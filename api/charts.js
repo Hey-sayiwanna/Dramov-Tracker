@@ -382,8 +382,29 @@ async function resolveProviderMeta(country = "US") {
   return { codeMap, iconMap, available };
 }
 
-async function fetchTitlesWithFilter(filter, count = 10, country = "US", locale = null) {
+// 热门剧专用：多要每一季的年份，用来判断这部剧最近有没有新一季（老剧重播不算热门新内容）
+const POPULAR_SEASONS_QUERY = POPULAR_RICH_QUERY.replace(
+  /(\.\.\. on Show \{\s*totalSeasonCount)/,
+  `$1
+          seasons(sortDirection: ASC) {
+            content(country: $country, language: "en") {
+              seasonNumber
+              originalReleaseYear
+              originalReleaseDate
+            }
+          }`
+);
+
+async function fetchTitlesWithFilter(filter, count = 10, country = "US", locale = null, opts = {}) {
   const vars = Object.assign({ country, first: count, filter }, locale || {});
+  if (opts.withSeasons) {
+    try {
+      const rs = await queryUpstream(POPULAR_SEASONS_QUERY, vars);
+      const es = rs?.data?.popularTitles?.edges || [];
+      if (es.length && !rs.errors) return es;
+    } catch (e) {}
+    // 季信息字段不认：按普通方式再查
+  }
   try {
     const r0 = await queryUpstream(POPULAR_RICH_QUERY, vars);
     const edges0 = r0?.data?.popularTitles?.edges || [];
@@ -511,6 +532,14 @@ function normalizeNode(node, defaultPlatformId, rankIdx = 0) {
     year: en.originalReleaseYear || new Date().getUTCFullYear(),
     releaseDate: en.originalReleaseDate || "",
     seasonNumber: node.totalSeasonCount || 1,
+    // 最新一季的年份（查不到为 null）
+    latestSeasonYear: Array.isArray(node.seasons)
+      ? node.seasons.reduce((m, se) => Math.max(m, Number(se && se.content && se.content.originalReleaseYear) || 0), 0) || null
+      : null,
+    // 最新一季的首播日期（YYYY-MM-DD，查不到为空）
+    latestSeasonDate: Array.isArray(node.seasons)
+      ? node.seasons.map((se) => String((se && se.content && se.content.originalReleaseDate) || "")).filter(Boolean).sort().pop() || ""
+      : "",
     totalEpisodes: 0,
     airedEpisodes: 0,
     runtime: Number(en.runtime) || 0,
@@ -598,6 +627,23 @@ function sortByChartRank(list) {
     .map((x) => x.it);
 }
 
+function isFreshMovie(it, freshFrom) {
+  return Number(it.year) >= freshFrom;
+}
+function isFreshShow(it, freshFrom) {
+  if (Number(it.year) >= freshFrom) return true;
+  if (it.latestSeasonYear) return it.latestSeasonYear >= freshFrom;
+  // 查不到每季年份时：只有当天榜单前 10 的老剧才算（多半是刚出新一季）
+  return !!(it.chartRank && it.chartRank <= 10);
+}
+// 新内容按每日榜排在前面；不够 14 部才用老内容补在后面
+function rankFreshFirst(list, isFresh) {
+  const sorted = sortByChartRank(list);
+  const fresh = sorted.filter(isFresh);
+  fresh.forEach((it) => (it.fresh = true));
+  return fresh.concat(sorted.filter((it) => !isFresh(it)));
+}
+
 function daysSinceDateStr(dateStr) {
   if (!dateStr) return 9999;
   const ms = Date.parse(dateStr);
@@ -643,8 +689,10 @@ module.exports = async (req, res) => {
           packages: allSixCodes,
           objectTypes: ["SHOW"]
         },
-        18,
-        country
+        40,
+        country,
+        null,
+        { withSeasons: true }
       ),
       // Task 2: Cross-Platform Hottest Movies (Pure popularity across all 6 streamers!)
       fetchTitlesWithFilter(
@@ -652,7 +700,7 @@ module.exports = async (req, res) => {
           packages: allSixCodes,
           objectTypes: ["MOVIE"]
         },
-        18,
+        40,
         country
       ),
       // Tasks 3..: Per-platform Top 10 (Movies + TV Shows combined, excluding documentaries)
@@ -706,16 +754,26 @@ module.exports = async (req, res) => {
         heroMap.set(key, it);
       }
     });
-    const heroNewShows = Array.from(heroMap.values()).slice(0, 16);
+    // 按当天流媒体榜名次给（客户端再按「最近是否刚播」筛），不让冷门但上线日期近的新剧挤掉真正热门的
+    const heroNewShows = sortByChartRank(Array.from(heroMap.values())).slice(0, 16);
 
+    // 热门剧 / 热门电影：六个平台合在一起的 JustWatch 每日榜，但只排「新内容」——
+    // 电影要今年或去年上映的；剧要今年或去年首播、或今年 / 去年出了新一季的。老片、老剧重温再火也不进前面。
+    const freshFrom = curYear - 1;
     const hotShowsTop =
       settled[1].status === "fulfilled"
-        ? sortByChartRank(settled[1].value.map((e, i) => normalizeNode(e.node, null, i)).filter((x) => x.title && !x.isDoc)).slice(0, 14)
+        ? rankFreshFirst(
+            settled[1].value.map((e, i) => normalizeNode(e.node, null, i)).filter((x) => x.title && !x.isDoc),
+            (it) => isFreshShow(it, freshFrom)
+          ).slice(0, 14)
         : [];
 
     const hotMoviesTop =
       settled[2].status === "fulfilled"
-        ? sortByChartRank(settled[2].value.map((e, i) => normalizeNode(e.node, null, i)).filter((x) => x.title && !x.isDoc)).slice(0, 14)
+        ? rankFreshFirst(
+            settled[2].value.map((e, i) => normalizeNode(e.node, null, i)).filter((x) => x.title && !x.isDoc),
+            (it) => isFreshMovie(it, freshFrom)
+          ).slice(0, 14)
         : [];
 
     const chartsByPlatform = {};

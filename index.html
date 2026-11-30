@@ -3572,7 +3572,18 @@
         return (Date.now() - ms) / 86400000;
       }
 
-      // Homepage Top 5 Hero: Strictly Hot NEW Dramas within the last 1-2 months (<= 65 days), sorted by popularity!
+      // 首页大海报：你开着的平台上「最近刚播 / 刚出新一季」的剧，按 JustWatch 当天的流媒体榜名次排，
+      // 榜上越靠前越先出现，所以每天会跟着榜单变；不按冷门的上线日期优先，没上榜的冷门新剧排到最后。
+      function heroLatestDays(it) {
+        const ds = [it.releaseDate, it.latestSeasonDate].filter(Boolean).map((d) => Date.parse(d)).filter((ms) => !Number.isNaN(ms));
+        if (!ds.length) return 9999;
+        return (Date.now() - Math.max(...ds)) / 86400000;
+      }
+      function heroRankOf(it) {
+        if (Number(it.chartRank)) return Number(it.chartRank);
+        if (Number(it.popRank)) return 1000 + Number(it.popRank);
+        return 100000 - (Number(it.heat) || 0) / 1000;
+      }
       function getGlobalTop5() {
         const visibleSet = new Set(getVisiblePlatformIds());
         const curYear = new Date().getFullYear();
@@ -3581,20 +3592,22 @@
 
         const addCandidate = (rawItem) => {
           const item = getEnrichedItem(rawItem);
+          if (item.mediaType !== "show") return;
+          if (Array.isArray(item.genres) && item.genres.includes("纪录片")) return;
           const matchesVisible =
             visibleSet.has(item.platformId) ||
             (Array.isArray(item.providers) && item.providers.some((p) => visibleSet.has(p)));
           if (!matchesVisible) return;
           const k = itemKey(item);
-          if (!poolMap.has(k) || (Number(item.heat) || 0) > (Number(poolMap.get(k).heat) || 0)) {
-            poolMap.set(k, item);
+          const prev = poolMap.get(k);
+          // 同一部剧出现多次：留排名更靠前、日期信息更全的那份
+          if (!prev || heroRankOf(item) < heroRankOf(prev) || (!prev.latestSeasonDate && item.latestSeasonDate)) {
+            poolMap.set(k, Object.assign({}, prev || {}, item, { latestSeasonDate: item.latestSeasonDate || (prev && prev.latestSeasonDate) || "" }));
           }
         };
 
-        // 1. Live 1-2 month new dramas from /api/charts
         liveHeroNewShows.forEach(addCandidate);
-
-        // 2. Per-platform items & seed new dramas on enabled platforms
+        liveHotShowsTop.forEach(addCandidate);
         getVisiblePlatformIds().forEach((pid) => {
           getPlatformItems(pid).forEach(addCandidate);
           if (!liveHeroNewShows.length) {
@@ -3602,40 +3615,29 @@
           }
         });
 
-        const allCandidates = Array.from(poolMap.values());
-        const showsOnly = allCandidates.filter((it) => it.mediaType === "show");
-
-        // Tier 1: Hot new dramas released within ~2 months (-7 to 65 days) and modern year (never 2011 legacy shows!)
-        const recent60 = showsOnly
-          .filter((it) => {
-            const d = getDaysSinceRelease(it);
-            return d >= -7 && d <= 65 && (Number(it.year) || curYear) >= minNewYear - 1;
-          })
-          .sort((a, b) => (Number(b.heat) || 0) - (Number(a.heat) || 0));
-
-        if (recent60.length >= 8) return recent60.slice(0, 8);
-
-        // Tier 2: Expand smoothly to ~3.5 months / current-year new dramas if fewer platforms are enabled
-        const pickedKeys = new Set(recent60.map(itemKey));
-        const recent110 = showsOnly
-          .filter((it) => {
-            if (pickedKeys.has(itemKey(it))) return false;
-            const d = getDaysSinceRelease(it);
-            return (Number(it.year) || curYear) >= minNewYear && (d <= 120 || (Number(it.seasonNumber) || 1) <= 2);
-          })
-          .sort((a, b) => (Number(b.heat) || 0) - (Number(a.heat) || 0));
-
-        const merged = [...recent60, ...recent110];
-        merged.forEach((it) => pickedKeys.add(itemKey(it)));
-
-        if (merged.length < 8) {
-          const fallbackNew = allCandidates
-            .filter((it) => !pickedKeys.has(itemKey(it)) && (Number(it.year) || curYear) >= minNewYear)
-            .sort((a, b) => (Number(b.heat) || 0) - (Number(a.heat) || 0));
-          merged.push(...fallbackNew);
+        const all = Array.from(poolMap.values());
+        const byRank = (a, b) => heroRankOf(a) - heroRankOf(b);
+        const picked = [];
+        const take = (list) => {
+          list.sort(byRank).forEach((it) => {
+            if (picked.length < 8 && !picked.includes(it)) picked.push(it);
+          });
+        };
+        // 1. 最近 4 个月内首播或出了新一季的
+        take(all.filter((it) => {
+          const d = heroLatestDays(it);
+          return d >= -7 && d <= 120;
+        }));
+        // 2. 不够再放宽到今年的新剧 / 新一季
+        if (picked.length < 8) {
+          take(all.filter((it) => {
+            const d = heroLatestDays(it);
+            return (d >= -7 && d <= 240) || Number(it.latestSeasonYear) >= minNewYear || Number(it.year) >= minNewYear;
+          }));
         }
-
-        return merged.slice(0, 8);
+        // 3. 实在太少（比如只开了一两个平台）：按榜单名次补满
+        if (picked.length < 4) take(all);
+        return picked;
       }
 
             function getItemTypeLabel(item) {
@@ -3804,12 +3806,25 @@
       }
 
       
+      // 热门剧 / 热门电影：不是一个平台一个平台凑的，是六个平台合在一起的 JustWatch 每日榜。
+      // 只把「新内容」排前面：电影要今年或去年上映；剧要今年或去年首播、或今年 / 去年出了新一季。
+      function isFreshForHot(it) {
+        if (it.fresh) return true;
+        const from = new Date().getFullYear() - 1;
+        if (Number(it.year) >= from) return true;
+        if (it.mediaType === "show" && Number(it.latestSeasonYear) >= from) return true;
+        return false;
+      }
+      // 热门电影不管你开了哪些平台，都按全部平台一起排；热门剧只看你开着的平台
+      const STREAM_PLATFORM_IDS = PLATFORMS.filter((p) => !p.kind).map((p) => p.id);
       function getMixedPopularItems(targetType) {
-        const visibleSet = new Set(getVisiblePlatformIds());
+        const scopeIds = targetType === "movie" ? STREAM_PLATFORM_IDS : getVisiblePlatformIds();
+        const visibleSet = new Set(scopeIds);
         const liveSource = targetType === "show" ? liveHotShowsTop : liveHotMoviesTop;
         const map = new Map();
+        const later = []; // 老内容：只在新内容不够时补在最后
 
-        const pushItem = (raw) => {
+        const pushItem = (raw, allowOld) => {
           const it = getEnrichedItem(raw);
           if (it.mediaType !== targetType) return;
           if (Array.isArray(it.genres) && it.genres.includes("纪录片")) return;
@@ -3817,18 +3832,20 @@
             visibleSet.has(it.platformId) ||
             (Array.isArray(it.providers) && it.providers.some((p) => visibleSet.has(p)));
           if (!matchesVis) return;
-          const k = itemKey(it);
-          if (!map.has(k) || (Number(it.heat) || 0) > (Number(map.get(k).heat) || 0)) {
-            map.set(k, it);
+          if (!allowOld && !isFreshForHot(it)) {
+            later.push(raw);
+            return;
           }
+          const k = itemKey(it);
+          if (!map.has(k)) map.set(k, it);
         };
 
-        // 1. Live cross-platform popularity chart first (preserves pure popularity order!)
-        liveSource.forEach(pushItem);
+        // 1. 六个平台合在一起的热门榜（服务器已按每日榜排好）
+        liveSource.forEach((x) => pushItem(x, false));
 
-        // 2. Supplement from visible platform Top 10 charts & seed items sorted purely by heat
+        // 2. 不够再从各平台榜单里补新内容（电影看全部平台，剧看你开着的），按每日榜名次排
         const extras = [];
-        getVisiblePlatformIds().forEach((pid) => {
+        scopeIds.forEach((pid) => {
           getPlatformItems(pid).forEach((it) => {
             if (it.mediaType === targetType) extras.push(it);
           });
@@ -3838,8 +3855,12 @@
             });
           }
         });
-        extras.sort((a, b) => (Number(b.heat) || 0) - (Number(a.heat) || 0));
-        extras.forEach(pushItem);
+        const rankOf = (it) => (Number(it.chartRank) || 0) || 1e6 - (Number(it.heat) || 0);
+        extras.sort((a, b) => rankOf(a) - rankOf(b));
+        if (map.size < 10) extras.forEach((x) => pushItem(x, false));
+
+        // 3. 还不够十部才用老内容补
+        if (map.size < 10) later.forEach((x) => pushItem(x, true));
 
         return Array.from(map.values()).slice(0, 14);
       }
@@ -6937,7 +6958,7 @@
       })();
 
       // 回到前台时看一眼有没有新版本（iPad / 电脑上 App 常驻后台，页面不会自己重新加载）
-      const APP_BUILD = "dramov-pwa-v44";
+      const APP_BUILD = "dramov-pwa-v45";
       let lastUpdateCheck = 0;
       async function checkForNewVersion() {
         if (!(location.protocol === "https:" || location.protocol === "http:")) return;
