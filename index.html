@@ -3526,10 +3526,7 @@
           if (await ensureSeasonInfo(it, false)) changed = true;
           await new Promise((r) => setTimeout(r, 350)); // TVmaze 限流：每 10 秒 20 次
         }
-        if (changed) {
-          if (activeNav === "home" && !isDetailOpen) runWhenTouchIdle("shelves", renderMixedHotShelves);
-          else pagerDirty.add("home");
-        }
+        if (changed) refreshHomeWhenUnseen();
       }
 
       function getPosterUrl(item, highRes, showSvgText = true) {
@@ -4972,6 +4969,7 @@
 
         activePlatformPageId = feedKey;
         isPlatformOpen = true;
+        if (homeRefreshPending) setTimeout(flushHomeRefresh, 600);
 
         const bannerBgMap = {
           hot_shows: "linear-gradient(180deg, rgba(30, 58, 138, 0.62) 0%, rgba(5, 7, 13, 1) 100%)",
@@ -5122,6 +5120,7 @@
         const scrim = document.getElementById("detailScrim");
         isDetailOpen = true;
         if (!wasAlreadyOpen) detailDirty = false;
+        if (homeRefreshPending) setTimeout(flushHomeRefresh, 600); // 详情页盖住首页以后再换首页
         syncOverlayBodyLock();
         if (!wasAlreadyOpen) pushShell(shell, scrim);
         if (!wasAlreadyOpen) {
@@ -5836,6 +5835,7 @@
           if (!c || !c.data || !c.data.chartsByPlatform) return false;
           if ((c.data.region || "US") !== getChartRegion()) return false; // 换了榜单地区，旧缓存不用
           if (Date.now() - (c.t || 0) > 7 * 86400000) return false; // 超过一周的旧榜单不用
+          splashWaitData = Date.now() - (c.t || 0) > 6 * 3600000;
           applyLiveChartsData(c.data);
           return true;
         } catch (e) {
@@ -5868,6 +5868,50 @@
         });
       }
 
+      // 首页正被看着的时候，后台到的新榜单 / 新季信息先不换上去（换上去就会看到闪一下），
+      // 等首页看不见的时候再悄悄换：开屏还没退、切到后台、进了详情页或平台页、滑到别的标签页。
+      let homeRefreshPending = false;
+      function homeVisibleNow() {
+        return (
+          activeNav === "home" &&
+          !isDetailOpen &&
+          !isPlatformOpen &&
+          document.visibilityState === "visible" &&
+          !document.documentElement.classList.contains("splash-on")
+        );
+      }
+      function renderHomeNow() {
+        try {
+          renderHeroCarousel();
+          renderStreamingCharts();
+          scheduleHeroPrefetch();
+        } catch (e) {}
+        pagerDirty.delete("home");
+      }
+      function refreshHomeWhenUnseen() {
+        if (homeVisibleNow()) {
+          homeRefreshPending = true;
+          return;
+        }
+        homeRefreshPending = false;
+        renderHomeNow();
+      }
+      function flushHomeRefresh() {
+        if (!homeRefreshPending || homeVisibleNow()) return;
+        // 正在右滑返回（首页露出来一半）时不动，等手松开再试
+        if (document.body.classList.contains("swiping") || document.body.classList.contains("page-moving") || touchActive) {
+          setTimeout(flushHomeRefresh, 400);
+          return;
+        }
+        homeRefreshPending = false;
+        renderHomeNow();
+      }
+
+      // 开屏要不要等最新榜单：本机没有榜单、或者榜单超过 6 小时，就让开屏多等一会儿（最多 3.5 秒），
+      // 在开屏底下换成最新的，进去以后不再变
+      let splashWaitData = false;
+      let splashDataDone = false;
+
       async function refreshLiveStreamingCharts(silent) {
         const sub = document.getElementById("liveSourceSub");
         if (!silent && sub) sub.textContent = "正在拉取六大流媒体最新热度榜...";
@@ -5887,8 +5931,14 @@
           } catch (e) {}
         }
 
-        if (gotServerCharts && activeNav !== "home") pagerDirty.add("home");
-        runWhenTouchIdle("active", renderActiveView);
+        if (silent) {
+          // 后台静默刷新：首页正看着就等看不见了再换
+          if (gotServerCharts) refreshHomeWhenUnseen();
+        } else {
+          if (gotServerCharts && activeNav !== "home") pagerDirty.add("home");
+          runWhenTouchIdle("active", renderActiveView);
+        }
+        splashDataDone = true;
         if (sub) {
           sub.textContent = gotServerCharts
             ? "六大流媒体实时热度已同步"
@@ -6198,6 +6248,7 @@
           setLensFraction(NAV_ORDER.indexOf(tab), false);
           if (!tab || tab === activeNav) return;
           activeNav = tab;
+          if (tab !== "home") flushHomeRefresh();
           document.querySelectorAll("#bottomNav .nav-btn").forEach((b) =>
             b.classList.toggle("active", b.getAttribute("data-nav") === activeNav)
           );
@@ -6254,6 +6305,7 @@
           );
           setNavMinimized(false);
           if (pagerDirty.has(activeNav)) renderActiveView();
+          if (activeNav !== "home" && homeRefreshPending) setTimeout(flushHomeRefresh, 500); // 等首页滑出去再换
           const fromIdx = Math.round(pagerEl.scrollLeft / (pagerEl.clientWidth || 1));
           const toIdx = PAGER_TABS.indexOf(activeNav);
           if (Math.abs(toIdx - fromIdx) <= 1) {
@@ -6899,6 +6951,7 @@
       startLocaleObserver();
       bindEvents();
       if (loadCachedLiveCharts()) preloadFirstScreenPosters();
+      else splashWaitData = true;
       renderActiveView();
       refreshLiveStreamingCharts(true);
 
@@ -6937,6 +6990,7 @@
           if (done || decoding) return;
           const slides = document.querySelectorAll("#heroTrack .hero-slide");
           const slide = slides[heroIdx] || slides[0];
+          if (splashWaitData && !splashDataDone) return; // 榜单太旧或没有：等最新的到了在开屏底下换好
           const hero = slide && slide.querySelector("img.hero-slide-img");
           if (!hero) {
             if (!slides.length && performance.now() > 1200) go(); // 没有大海报（比如首次打开还没有榜单）
@@ -6958,7 +7012,7 @@
       })();
 
       // 回到前台时看一眼有没有新版本（iPad / 电脑上 App 常驻后台，页面不会自己重新加载）
-      const APP_BUILD = "dramov-pwa-v45";
+      const APP_BUILD = "dramov-pwa-v46";
       let lastUpdateCheck = 0;
       async function checkForNewVersion() {
         if (!(location.protocol === "https:" || location.protocol === "http:")) return;
@@ -6973,22 +7027,45 @@
             const reg = navigator.serviceWorker && (await navigator.serviceWorker.getRegistration());
             if (reg) await reg.update();
           } catch (e) {}
-          const doReload = () => {
-            const typing = document.activeElement && document.activeElement.matches && document.activeElement.matches("input, textarea");
-            if (isDetailOpen || isPlatformOpen || typing) {
-              setTimeout(doReload, 4000);
-              return;
-            }
-            showToast("发现新版本，正在更新…");
-            setTimeout(() => location.reload(), 600);
-          };
-          doReload();
+          // 刚打开 / 刚切回来（1.5 秒内）：直接重新载入，看起来就是正常的开屏启动；
+          // 用着用着才发现：不打断，等切到后台时再换，下次回来就是新版本
+          if (performance.now() - becameVisibleAt < 1500 || document.visibilityState !== "visible") {
+            reloadForUpdate();
+          } else {
+            reloadWhenHidden = true;
+          }
         } catch (e) {}
       }
+      let becameVisibleAt = 0; // 页面刚载入算刚打开
+      let reloadWhenHidden = false;
+      // 防止新旧版本对不上时反复重新载入：30 秒内只为更新重载一次
+      function reloadForUpdate() {
+        try {
+          const t = Number(sessionStorage.getItem("dramov_upd_reload")) || 0;
+          if (Date.now() - t < 30000) return;
+          sessionStorage.setItem("dramov_upd_reload", String(Date.now()));
+        } catch (e) {}
+        location.reload();
+      }
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") checkForNewVersion();
+        if (document.visibilityState === "visible") {
+          becameVisibleAt = performance.now();
+          if (reloadWhenHidden) {
+            reloadWhenHidden = false;
+            reloadForUpdate();
+            return;
+          }
+          lastUpdateCheck = 0; // 每次切回来都马上看一眼
+          checkForNewVersion();
+        } else {
+          if (reloadWhenHidden) {
+            reloadWhenHidden = false;
+            reloadForUpdate();
+          }
+          flushHomeRefresh(); // 切到后台：把等着的首页更新换上
+        }
       });
-      setTimeout(checkForNewVersion, 8000);
+      checkForNewVersion();
 
       if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
         window.addEventListener("load", () => {
