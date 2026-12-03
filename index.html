@@ -7012,7 +7012,7 @@
       })();
 
       // 回到前台时看一眼有没有新版本（iPad / 电脑上 App 常驻后台，页面不会自己重新加载）
-      const APP_BUILD = "dramov-pwa-v47";
+      const APP_BUILD = "dramov-pwa-v48";
       let lastUpdateCheck = 0;
       async function checkForNewVersion() {
         if (!(location.protocol === "https:" || location.protocol === "http:")) return;
@@ -7084,6 +7084,69 @@
           navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});
         });
       }
+    })();
+  </script>
+  <script>
+    // iPad 主屏幕 App 的系统 bug：截屏、多任务预览时，系统会临时按另一个方向给 App 拍快照，
+    // 回来后偶尔停在错误的宽度（横屏却只按竖屏宽度排版，右边一片白）。
+    // 只在明确判断出「宽度和方向对不上」时，重新套一次 viewport 让系统重新排版；平时什么都不做。
+    (function () {
+      const meta = document.querySelector('meta[name="viewport"]');
+      if (!meta) return;
+      const base = meta.getAttribute("content");
+      function deviceLandscape() {
+        const t = screen.orientation && screen.orientation.type;
+        if (t) return t.indexOf("landscape") === 0;
+        if (typeof window.orientation === "number") return Math.abs(window.orientation) === 90;
+        return null;
+      }
+      function sides() {
+        return [Math.min(screen.width, screen.height), Math.max(screen.width, screen.height)];
+      }
+      function looksStuck() {
+        const land = deviceLandscape();
+        if (land == null) return false;
+        const [shortSide, longSide] = sides();
+        if (!shortSide || longSide - shortSide < 50) return false;
+        const w = window.innerWidth;
+        // 横屏却正好是竖屏宽度，或竖屏却正好是横屏宽度：分屏 / 台前调度不会刚好是这两个数
+        return land ? Math.abs(w - shortSide) <= 2 : Math.abs(w - longSide) <= 2;
+      }
+      let tries = 0;
+      let timer = null;
+      function heal() {
+        if (!looksStuck()) {
+          tries = 0;
+          return;
+        }
+        if (tries >= 3) return;
+        tries++;
+        const [shortSide, longSide] = sides();
+        const want = deviceLandscape() ? longSide : shortSide;
+        meta.setAttribute("content", base.replace("width=device-width", "width=" + want));
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            meta.setAttribute("content", base);
+            timer = setTimeout(heal, 500);
+          })
+        );
+      }
+      function schedule(delay, reset) {
+        if (reset) tries = 0;
+        clearTimeout(timer);
+        timer = setTimeout(heal, delay);
+      }
+      window.addEventListener("resize", () => schedule(400));
+      window.addEventListener("orientationchange", () => schedule(600, true));
+      window.addEventListener("focus", () => schedule(300, true));
+      window.addEventListener("pageshow", () => schedule(300, true));
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") schedule(300, true);
+      });
+      if (screen.orientation && screen.orientation.addEventListener) {
+        screen.orientation.addEventListener("change", () => schedule(600, true));
+      }
+      schedule(1200, true);
     })();
   </script>
 </body>
