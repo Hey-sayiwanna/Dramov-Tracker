@@ -7012,7 +7012,7 @@
       })();
 
       // 回到前台时看一眼有没有新版本（iPad / 电脑上 App 常驻后台，页面不会自己重新加载）
-      const APP_BUILD = "dramov-pwa-v46";
+      const APP_BUILD = "dramov-pwa-v47";
       let lastUpdateCheck = 0;
       async function checkForNewVersion() {
         if (!(location.protocol === "https:" || location.protocol === "http:")) return;
@@ -7029,7 +7029,10 @@
           } catch (e) {}
           // 刚打开 / 刚切回来（1.5 秒内）：直接重新载入，看起来就是正常的开屏启动；
           // 用着用着才发现：不打断，等切到后台时再换，下次回来就是新版本
-          if (performance.now() - becameVisibleAt < 1500 || document.visibilityState !== "visible") {
+          // 只要手指碰过屏幕（比如已经点了大海报、详情页正在滑进来），就绝不当场重载——
+          // 当场重载会把正在滑入的页面定格成半张图再闪一下。改为等切到后台时再换。
+          const untouched = !touchedSinceVisible && !isDetailOpen && !isPlatformOpen;
+          if (document.visibilityState !== "visible" || (untouched && performance.now() - becameVisibleAt < 1500)) {
             reloadForUpdate();
           } else {
             reloadWhenHidden = true;
@@ -7038,6 +7041,11 @@
       }
       let becameVisibleAt = 0; // 页面刚载入算刚打开
       let reloadWhenHidden = false;
+      let touchedSinceVisible = false; // 打开 / 切回来以后，手指有没有碰过屏幕
+      let hiddenAt = 0;
+      ["touchstart", "pointerdown", "keydown"].forEach((ev) =>
+        document.addEventListener(ev, () => (touchedSinceVisible = true), { passive: true, capture: true })
+      );
       // 防止新旧版本对不上时反复重新载入：30 秒内只为更新重载一次
       function reloadForUpdate() {
         try {
@@ -7050,6 +7058,7 @@
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {
           becameVisibleAt = performance.now();
+          touchedSinceVisible = false;
           if (reloadWhenHidden) {
             reloadWhenHidden = false;
             reloadForUpdate();
@@ -7057,7 +7066,10 @@
           }
           lastUpdateCheck = 0; // 每次切回来都马上看一眼
           checkForNewVersion();
+          // 在后台放了半小时以上：静默拉一次最新榜单，首页看着时先不换，等看不见了再换
+          if (hiddenAt && Date.now() - hiddenAt > 30 * 60 * 1000) refreshLiveStreamingCharts(true);
         } else {
+          hiddenAt = Date.now();
           if (reloadWhenHidden) {
             reloadWhenHidden = false;
             reloadForUpdate();
