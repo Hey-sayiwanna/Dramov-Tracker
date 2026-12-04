@@ -4332,6 +4332,7 @@
       }
 
       function renderWatchlistView() {
+        setTimeout(backfillRecordPosters, 300); // 有没海报的旧记录就去补
         const known = getAllKnownItemsMap();
         const entries = [];
         Object.entries(appState.userRecords || {}).forEach(([k, rec]) => {
@@ -5510,6 +5511,103 @@
         wBtn.style.borderRadius = "999px";
       }
 
+      // 片单记录里要存的图片地址（不存占位图）
+      function snapshotImages(item, prevSnap) {
+        const it = getEnrichedItem(item);
+        const ok = (u) => typeof u === "string" && u.length > 4 && !u.startsWith("data:");
+        const out = {};
+        const hd = ok(it.posterHd) ? it.posterHd : prevSnap && ok(prevSnap.posterHd) ? prevSnap.posterHd : "";
+        const th = ok(it.posterThumb) ? it.posterThumb : prevSnap && ok(prevSnap.posterThumb) ? prevSnap.posterThumb : "";
+        if (hd) out.posterHd = hd;
+        if (th || hd) out.posterThumb = th || hd;
+        const bd = Array.isArray(it.backdrops) ? it.backdrops.filter(ok).slice(0, 2) : [];
+        if (bd.length) out.backdrops = bd;
+        else if (prevSnap && Array.isArray(prevSnap.backdrops) && prevSnap.backdrops.length) out.backdrops = prevSnap.backdrops.slice(0, 2);
+        return out;
+      }
+
+      // 以前的片单记录没存海报，掉出榜单后就只剩占位图：
+      // 先从现在已知的数据里补；还缺的，按片名去片库搜索（和榜单同一个海报来源），再不行用 TVmaze / iTunes。
+      // 补到的海报写回本机片单，以后不用再找。只改海报字段，不动 updatedAt，不影响同步合并。
+      let posterBackfillRunning = false;
+      const posterBackfillTried = new Set(); // 这次打开已经找过的，不反复请求
+      async function backfillRecordPosters() {
+        if (posterBackfillRunning) return;
+        const recs = appState.userRecords || {};
+        const lacking = Object.entries(recs).filter(([k, r]) => r && r.snapshot && !r.snapshot.posterHd && !posterBackfillTried.has(k));
+        if (!lacking.length) return;
+        posterBackfillRunning = true;
+        let changed = false;
+        try {
+          // 1. 现有数据里就有（榜单、片库、搜索结果、详情页补全过的）
+          const known = new Map();
+          const put = (it) => {
+            const k = itemKey(it);
+            if (k && !known.has(k)) known.set(k, it);
+          };
+          Object.values(liveChartsByPlatform).flat().forEach(put);
+          [...liveHeroNewShows, ...liveHotShowsTop, ...liveHotMoviesTop, ...liveGlobalTop].forEach(put);
+          Object.values(platformCatalogPools).forEach((pool) => (pool.allLoaded || []).forEach(put));
+          extraSearchItems.forEach(put);
+          const still = [];
+          lacking.forEach(([k, r]) => {
+            const src = known.get(k) || r.snapshot;
+            const imgs = snapshotImages(src, r.snapshot);
+            if (imgs.posterHd) {
+              Object.assign(r.snapshot, imgs);
+              changed = true;
+            } else still.push([k, r]);
+          });
+          if (changed) saveLocalState();
+          // 2. 按片名搜索，每次最多补 12 部，两路并行
+          const batch = still.slice(0, 12);
+          batch.forEach(([k]) => posterBackfillTried.add(k));
+          const findOne = async ([k, r]) => {
+            const snap = r.snapshot;
+            const q = snap.enTitle || snap.title;
+            if (!q) return;
+            let hit = null;
+            if (location.protocol.startsWith("http")) {
+              try {
+                const res = await fetchWithTimeout(`./api/catalog?feedType=search&q=${encodeURIComponent(q)}`, 12000);
+                if (res.ok) {
+                  const data = await res.json();
+                  const items = data.items || [];
+                  hit =
+                    items.find((x) => itemKey(x) === k && x.mediaType === snap.mediaType && x.posterHd) ||
+                    items.find((x) => itemKey(x) === k && x.posterHd) ||
+                    null;
+                }
+              } catch (e) {}
+            }
+            if (!hit) {
+              try {
+                await enrichSingleItemMedia(snap);
+                const e = enrichCache[k];
+                if (e && e.posterHd) hit = e;
+              } catch (e) {}
+            }
+            if (hit) {
+              const imgs = snapshotImages(hit, snap);
+              if (imgs.posterHd) {
+                Object.assign(snap, imgs);
+                changed = true;
+              }
+            }
+          };
+          for (let i = 0; i < batch.length; i += 2) {
+            await Promise.allSettled(batch.slice(i, i + 2).map(findOne));
+          }
+          if (changed) {
+            saveLocalState();
+            if (activeNav === "watchlist") runWhenTouchIdle("watchlist", renderWatchlistView);
+            else pagerDirty.add("watchlist");
+          }
+        } finally {
+          posterBackfillRunning = false;
+        }
+      }
+
       function mutateRecord(item, fn) {
         const k = itemKey(item);
         const prev = appState.userRecords[k] || { fav: false, watched: false, watchedEp: 0, updatedAt: 0 };
@@ -5529,7 +5627,10 @@
           airedEpisodes: item.airedEpisodes || 0,
           runtime: item.runtime || 0,
           genres: item.genres || [],
-          synopsis: item.synopsis || ""
+          synopsis: item.synopsis || "",
+          year: item.year || 0,
+          // 海报也存进片单：这部剧掉出榜单以后，片单里照样有图
+          ...snapshotImages(item, prev.snapshot)
         };
         next.updatedAt = Date.now();
         appState.userRecords[k] = next;
@@ -7012,7 +7113,7 @@
       })();
 
       // 回到前台时看一眼有没有新版本（iPad / 电脑上 App 常驻后台，页面不会自己重新加载）
-      const APP_BUILD = "dramov-pwa-v47";
+      const APP_BUILD = "dramov-pwa-v49";
       let lastUpdateCheck = 0;
       async function checkForNewVersion() {
         if (!(location.protocol === "https:" || location.protocol === "http:")) return;
